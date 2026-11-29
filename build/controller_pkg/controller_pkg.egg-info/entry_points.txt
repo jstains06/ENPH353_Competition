@@ -1,0 +1,2 @@
+[console_scripts]
+controller = controller_pkg.test_controller:main

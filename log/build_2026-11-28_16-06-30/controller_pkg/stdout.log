@@ -1,0 +1,20 @@
+running develop
+running egg_info
+creating controller_pkg.egg-info
+writing controller_pkg.egg-info/PKG-INFO
+writing dependency_links to controller_pkg.egg-info/dependency_links.txt
+writing requirements to controller_pkg.egg-info/requires.txt
+writing top-level names to controller_pkg.egg-info/top_level.txt
+writing manifest file 'controller_pkg.egg-info/SOURCES.txt'
+reading manifest file 'controller_pkg.egg-info/SOURCES.txt'
+writing manifest file 'controller_pkg.egg-info/SOURCES.txt'
+running build_ext
+Creating /home/fizzer/2026_competition_ws/install/controller_pkg/lib/python3.12/site-packages/controller-pkg.egg-link (link to .)
+
+Installed /home/fizzer/2026_competition_ws/build/controller_pkg
+running symlink_data
+creating /home/fizzer/2026_competition_ws/install/controller_pkg/share/ament_index
+creating /home/fizzer/2026_competition_ws/install/controller_pkg/share/ament_index/resource_index
+creating /home/fizzer/2026_competition_ws/install/controller_pkg/share/ament_index/resource_index/packages
+symbolically linking /home/fizzer/2026_competition_ws/build/controller_pkg/resource/controller_pkg -> /home/fizzer/2026_competition_ws/install/controller_pkg/share/ament_index/resource_index/packages
+symbolically linking /home/fizzer/2026_competition_ws/build/controller_pkg/package.xml -> /home/fizzer/2026_competition_ws/install/controller_pkg/share/controller_pkg

@@ -1,0 +1,12 @@
+<launch>
+    <arg name="use_pose_feedback" default="true" />
+    <node pkg="ros_gz_bridge" exec="parameter_bridge" name="course_replay_bridge"
+          args="/world/fast_world/control@ros_gz_interfaces/srv/ControlWorld
+                /world/fast_world/stats@ros_gz_interfaces/msg/WorldStatistics[gz.msgs.WorldStatistics
+                /model/my_robot/cmd_vel@geometry_msgs/msg/Twist[gz.msgs.Twist
+                /model/my_robot/pose@geometry_msgs/msg/PoseStamped[gz.msgs.Pose"
+          on_exit="shutdown" />
+    <node pkg="controller_pkg" exec="controller" on_exit="shutdown">
+        <param name="use_pose_feedback" value="$(var use_pose_feedback)" />
+    </node>
+</launch>

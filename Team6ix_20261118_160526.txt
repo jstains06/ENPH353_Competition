@@ -1,0 +1,26 @@
+16:02:55.572: Clue SIZE: 0003
+16:02:55.572: Clue VICTIM: PIT CREQ
+16:02:55.572: Clue CRIME: SABOTAGE
+16:02:55.575: Clue TIME: LAP66
+16:02:55.576: Clue PLACE: DRS ZONE
+16:02:55.576: Clue MOTIVE: FAME N GLORY
+16:02:55.583: Clue WEAPON: TORQUE HEX
+16:02:55.589: Clue BANDIT: DRIFT KING
+16:05:26.595: Message received: Team6ix,multi21,0,nothing
+16:05:26.599: Timer started.
+16:05:26.687: First command velocity received.
+16:05:30.691: Message received: Team6ix,multi21,-1,nothing
+16:05:30.693: Timer stopped: 4.06 sec sim time (real time: 4.0sec).
+16:05:30.697: Updating story ...
+16:07:21.312: Message received: Team6ix,multi21,-1,nothing
+16:07:21.324: Careful there detective the timer is not active yet. How about you start the timer first.
+16:07:52.234: Message received: Team6ix,multi21,0,nothing
+16:07:52.241: Timer started.
+16:07:56.315: Message received: Team6ix,multi21,-1,nothing
+16:07:56.324: Timer stopped: 4.02 sec sim time (real time: 4.0sec).
+16:07:56.325: Updating story ...
+16:08:16.146: Message received: Team6ix,multi21,0,nothing
+16:08:16.148: Timer started.
+16:08:20.207: Message received: Team6ix,multi21,-1,nothing
+16:08:20.212: Timer stopped: 3.93 sec sim time (real time: 4.0sec).
+16:08:20.214: Updating story ...

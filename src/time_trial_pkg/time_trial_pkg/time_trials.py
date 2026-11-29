@@ -14,7 +14,7 @@ class Driver_Node(Node):
 
         self.score_pub_ = self.create_publisher(msg_type=String, topic='/score_tracker', qos_profile=10)
         self.cmd_vel_pub_ = self.create_publisher(msg_type=Twist, topic='/cmd_vel', qos_profile=10)
-        time.sleep(2.0)
+        time.sleep(5.0)
 
         self.score_pub_.publish(msg=START_TIMER_MSG)
 

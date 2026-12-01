@@ -86,8 +86,7 @@ class DriverNode(Node):
         """Track simulation time and detect a reset during the route."""
         stamp = message.clock
         sim_time_ns = stamp.sec * NANOSECONDS_PER_SECOND + stamp.nanosec
-        if (self.round_deadline is not None and self.sim_time_ns is not None
-                and sim_time_ns < self.sim_time_ns):
+        if self.round_deadline is not None and sim_time_ns < self.sim_time_ns:
             raise RuntimeError('Simulation time moved backwards during the round.')
         if sim_time_ns != self.sim_time_ns:
             self.sim_time_ns = sim_time_ns

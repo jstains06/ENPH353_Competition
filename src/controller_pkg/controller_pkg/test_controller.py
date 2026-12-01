@@ -1,213 +1,248 @@
 #!/usr/bin/env python3
-"""Drive the course from the normal Gazebo spawn using Twist commands."""
+"""Execute the fixed competition route with Twist commands and simulation time."""
 
-import math
 from time import monotonic, sleep
 
-from geometry_msgs.msg import PoseStamped
 from geometry_msgs.msg import Twist
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from ros_gz_interfaces.msg import WorldStatistics
 from ros_gz_interfaces.srv import ControlWorld
-from std_msgs.msg import String
+from rosgraph_msgs.msg import Clock
+from std_msgs.msg import Int32, String
 
 from .course_route import COURSE_ROUTE
-from .course_waypoints import CLUE_VIEWS
-from .course_waypoints import CourseFollower
+from .mountain_route import MOUNTAIN_ROUTE
 
 
+STARTUP_DELAY = 1.0
+CLOCK_TIMEOUT = 5.0
+COMMAND_REFRESH = 0.15
+SCAN_SETTLE = 0.25
+ROUND_LIMIT = 239.0
+NANOSECONDS_PER_SECOND = 1_000_000_000
 WORLD = '/world/fast_world'
-STEP_SECONDS = 0.005  # The max_step_size configured in fast_empty.sdf.
-CLUE_VIEW_SECONDS = 0.65
+STEP_SECONDS = 0.005  # max_step_size in fast_empty.sdf
+FRESH_WORLD_SETTLE = 8.0
 
 
-class Driver_Node(Node):
-    """Drive the hard-coded course using Gazebo's fixed physics step."""
+class DriverNode(Node):
+    """Drive from the standard spawn using only the competition interfaces."""
 
     def __init__(self):
         super().__init__('driver_node')
-        self.score_pub_ = self.create_publisher(String, '/score_tracker', 10)
-        self.cmd_vel_pub_ = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.score_pub = self.create_publisher(String, '/score_tracker', 10)
+        self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        # The team's clue reader can process camera frames while this topic is nonzero.
+        self.scan_pub = self.create_publisher(Int32, '/clue_scan', 10)
+        self.create_subscription(Clock, '/clock', self.on_clock, qos_profile_sensor_data)
+        self.team = self.declare_parameter('team_name', 'Team6ix').value
+        self.password = self.declare_parameter('team_password', 'multi21').value
         self.move = Twist()
+        self.sim_time_ns = None
+        self.last_clock_update = None
+        self.next_refresh = None
+        self.round_deadline = None
+        self.fixed_steps = self.declare_parameter('fixed_steps', False).value
+        self.mountain_only = self.declare_parameter('mountain_only', False).value
         self.stats = None
-        self.last_command = None
-        self.pose = None
-        self.use_pose_feedback = self.declare_parameter('use_pose_feedback', True).value
-        self.create_subscription(WorldStatistics, f'{WORLD}/stats', self.on_stats, 10)
-        self.create_subscription(Twist, '/model/my_robot/cmd_vel', self.on_command, 10)
-        if self.use_pose_feedback:
-            self.create_subscription(PoseStamped, '/model/my_robot/pose', self.on_pose, 10)
-        self.world_control = self.create_client(ControlWorld, f'{WORLD}/control')
+        self.relayed_move = None
+        if self.fixed_steps:
+            self.world_control = self.create_client(ControlWorld, f'{WORLD}/control')
+            self.create_subscription(WorldStatistics, f'{WORLD}/stats', self.on_stats, 10)
+            self.create_subscription(Twist, '/model/my_robot/cmd_vel', self.on_relayed_move, 10)
 
-    def on_stats(self, stats):
-        """Store the latest iteration and pause state from Gazebo."""
-        self.stats = stats
+    def on_stats(self, message):
+        """Keep the latest iteration count from Gazebo."""
+        self.stats = message
 
-    def on_command(self, command):
-        """Confirm the ROS bridge relayed the current velocity command."""
-        self.last_command = (command.linear.x, command.angular.z)
+    def on_relayed_move(self, message):
+        """Confirm the velocity reached Gazebo."""
+        self.relayed_move = (message.linear.x, message.angular.z)
 
-    def on_pose(self, message):
-        """Read the robot's position and heading in the Gazebo world."""
-        p, q = message.pose.position, message.pose.orientation
-        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
-        self.pose = (p.x, p.y, yaw)
+    def wait_until(self, ready, seconds, error):
+        """Process ROS messages while waiting for Gazebo."""
+        deadline = monotonic() + seconds
+        while not ready():
+            if monotonic() >= deadline:
+                raise RuntimeError(error)
+            rclpy.spin_once(self, timeout_sec=0.05)
 
-    def control_world(self, *, pause, steps=0):
-        """Request a pause, resume or fixed number of physics steps."""
+    def control_world(self, pause, steps=0):
+        """Pause, advance or resume physics during a training run."""
         request = ControlWorld.Request()
         request.world_control.pause = pause
         request.world_control.multi_step = steps
-        action = f'advance {steps} steps' if steps else ('pause' if pause else 'resume')
-        message = f'Gazebo did not confirm the request to {action}.'
         result = self.world_control.call_async(request)
-        self.wait_until(result.done, 5, message)
+        error = 'Gazebo did not confirm the world control request.'
+        self.wait_until(result.done, 5.0, error)
         if not result.result().success:
-            raise RuntimeError(message)
+            raise RuntimeError(error)
 
-    def wait_until(self, is_ready, timeout, message):
-        """Wait for a simulator update with a wall-clock deadline."""
-        deadline = monotonic() + timeout
-        while not is_ready():
-            if monotonic() >= deadline:
-                raise RuntimeError(message)
-            rclpy.spin_once(self, timeout_sec=0.05)
+    def on_clock(self, message):
+        """Track simulation time and detect a reset during the route."""
+        stamp = message.clock
+        sim_time_ns = stamp.sec * NANOSECONDS_PER_SECOND + stamp.nanosec
+        if (self.round_deadline is not None and self.sim_time_ns is not None
+                and sim_time_ns < self.sim_time_ns):
+            raise RuntimeError('Simulation time moved backwards during the round.')
+        if sim_time_ns != self.sim_time_ns:
+            self.sim_time_ns = sim_time_ns
+            self.last_clock_update = monotonic()
 
     def send_move(self, forward, turn):
-        """Publish a velocity and wait for it to reach Gazebo."""
+        """Publish the requested forward and angular velocities."""
         self.move.linear.x = forward
         self.move.angular.z = turn
-        self.last_command = None
-        self.cmd_vel_pub_.publish(self.move)
-        self.wait_until(
-            lambda: self.last_command == (forward, turn), 2,
-            'The ROS bridge did not deliver /cmd_vel to Gazebo.',
-        )
-        # Give the drive plugin's separate transport callback time to receive it.
-        sleep(0.012)
+        self.cmd_vel_pub.publish(self.move)
+        self.next_refresh = monotonic() + COMMAND_REFRESH
 
-    def hold_move(self, seconds, forward, turn):
-        """Advance the simulation while holding one velocity command."""
+    def wait_for_sim(self, seconds):
+        """Hold the current command for the requested simulation duration."""
+        if self.fixed_steps:
+            stamp = self.stats.sim_time
+            now = stamp.sec * NANOSECONDS_PER_SECOND + stamp.nanosec
+            if (self.round_deadline is not None
+                    and now + round(seconds * NANOSECONDS_PER_SECOND) >= self.round_deadline):
+                raise RuntimeError('The route reached the competition time limit.')
+            steps = round(seconds / STEP_SECONDS)
+            end_iteration = self.stats.iterations + steps
+            self.control_world(pause=True, steps=steps)
+            self.wait_until(
+                lambda: self.stats.iterations >= end_iteration,
+                max(8.0, seconds * 3),
+                f'Gazebo did not finish the {seconds:.2f} s move.',
+            )
+            # The stats message can arrive before the last physics step has finished.
+            sleep(0.012)
+            return
+
+        end = min(self.sim_time_ns + round(seconds * NANOSECONDS_PER_SECOND), self.round_deadline)
+        while self.sim_time_ns < end:
+            now = monotonic()
+            if now - self.last_clock_update >= CLOCK_TIMEOUT:
+                raise RuntimeError('No advancing /clock messages for five seconds.')
+            if now >= self.next_refresh:
+                self.send_move(self.move.linear.x, self.move.angular.z)
+            rclpy.spin_once(self, timeout_sec=0.05)
+        if self.sim_time_ns >= self.round_deadline:
+            raise RuntimeError('The route reached the competition time limit.')
+
+    def hold_move(self, seconds, forward=0.0, turn=0.0):
+        """Send a velocity command for a fixed simulation duration."""
+        self.relayed_move = None
         self.send_move(forward, turn)
-        steps = round(seconds / STEP_SECONDS)
-        final_iteration = self.stats.iterations + steps
-        self.control_world(pause=True, steps=steps)
-        self.wait_until(
-            lambda: self.stats.iterations >= final_iteration,
-            8,
-            f'Gazebo did not finish the {seconds:.2f} s move.',
-        )
-        # Statistics can arrive before all systems finish the last iteration.
-        sleep(0.012)
+        if self.fixed_steps:
+            def delivered():
+                if self.relayed_move == (forward, turn):
+                    return True
+                if monotonic() >= self.next_refresh:
+                    self.send_move(forward, turn)
+                return False
 
-    def update_pose(self):
-        """Process pose messages from the last few physics steps."""
-        deadline = monotonic() + 0.025
-        while monotonic() < deadline:
-            rclpy.spin_once(self, timeout_sec=0.005)
+            self.wait_until(
+                delivered, 5.0,
+                'The ROS bridge did not deliver /cmd_vel to Gazebo.',
+            )
+            # Gazebo's drive plugin has its own transport callback.
+            sleep(0.012)
+        self.wait_for_sim(seconds)
 
-    def turn_to(self, heading):
-        """Rotate in place until the camera points in the requested direction."""
-        for _ in range(45):
-            self.update_pose()
-            error = math.remainder(heading - self.pose[2], math.tau)
-            if abs(error) < 0.065:
+    def wait_for_start(self):
+        """Give ROS discovery time and confirm that the simulator and scorer are ready."""
+        if self.fixed_steps:
+            self.wait_until(
+                lambda: (self.stats is not None and self.world_control.service_is_ready()
+                         and self.cmd_vel_pub.get_subscription_count()
+                         and (self.mountain_only or self.score_pub.get_subscription_count())),
+                30.0, 'Start the Gazebo competition world and its bridge first.',
+            )
+            return
+
+        ready_after = monotonic() + STARTUP_DELAY
+        timeout = ready_after + 30.0
+        first_clock = None
+        while monotonic() < timeout:
+            rclpy.spin_once(self, timeout_sec=0.05)
+            if first_clock is None or self.sim_time_ns < first_clock:
+                first_clock = self.sim_time_ns
+            if (monotonic() >= ready_after
+                    and first_clock is not None
+                    and self.sim_time_ns - first_clock >= NANOSECONDS_PER_SECOND
+                    and monotonic() - self.last_clock_update < CLOCK_TIMEOUT
+                    and self.cmd_vel_pub.get_subscription_count()
+                    and (self.mountain_only or self.score_pub.get_subscription_count())):
                 return
-            turn = math.copysign(min(2.8, max(0.45, 3 * abs(error))), error)
-            self.hold_move(0.20, 0.0, turn)
-        raise RuntimeError('The robot could not turn to the viewing heading.')
+        raise RuntimeError('Start the running Gazebo competition world and score tracker first.')
 
-    def scan_clue(self, number, targets, exit_heading):
-        """Hold still at each heading across a clue board's spawn range."""
-        self.get_logger().info(f'Scanning clue {number}.')
-        self.hold_move(0.15, 0.0, 0.0)
-        for index, (target_x, target_y) in enumerate(targets, start=1):
-            self.update_pose()
-            x, y, _ = self.pose
-            self.turn_to(math.atan2(target_y - y, target_x - x))
-            self.get_logger().info(f'Clue {number} view {index}/{len(targets)}: holding still.')
-            self.hold_move(CLUE_VIEW_SECONDS, 0.0, 0.0)
-        self.turn_to(exit_heading)
+    def score_timer(self, clue_id):
+        """Send a start or stop message to the score tracker."""
+        self.score_pub.publish(String(data=f'{self.team},{self.password},{clue_id},NA'))
 
-    def follow_waypoints(self):
-        """Follow the saved centerline while recording velocity commands on /cmd_vel."""
-        follower = CourseFollower()
-        views = [(follower.distance_at(*position), targets) for position, targets in CLUE_VIEWS]
-        pending_views = iter(enumerate(views, start=1))
-        next_view = next(pending_views, None)
-        self.hold_move(1.0, 0.0, 0.0)
-        section = None
-        checkpoint = 0.0
-        remaining_attempts = 30
-        while remaining_attempts:
-            self.update_pose()
-            stop_at = follower.distances[-1] if next_view is None else next_view[1][0]
-            move = follower.next_move(*self.pose, stop_at)
-            if move is None:
-                if next_view is not None:
-                    number, (_, targets) = next_view
-                    self.scan_clue(number, targets, follower.heading_ahead())
-                    next_view = next(pending_views, None)
-                    continue
-                self.hold_move(0.45, 0.0, 0.0)
-                self.get_logger().info('Reached the finish near clue 8.')
-                return
-            name, seconds, forward, turn = move
-            if name != section:
-                section = name
-                self.get_logger().info(section)
-            if follower.progress - checkpoint >= 0.025:
-                checkpoint = follower.progress
-                remaining_attempts = 30
-            self.hold_move(seconds, forward, turn)
-            remaining_attempts -= 1
-        x, y, _ = self.pose
-        raise RuntimeError(f'The robot stopped making progress near ({x:.2f}, {y:.2f}).')
-
-    def replay_timed_route(self):
-        """Replay the saved Twist commands without using position."""
-        for section, moves in COURSE_ROUTE:
-            self.get_logger().info(section)
-            for seconds, forward, turn in moves:
-                self.hold_move(seconds, forward, turn)
+    def scan(self, board, seconds):
+        """Let the robot settle before signaling a stationary clue view."""
+        self.hold_move(SCAN_SETTLE)
+        self.get_logger().info(f'Scanning clue {board}.')
+        self.scan_pub.publish(Int32(data=board))
+        try:
+            self.wait_for_sim(seconds)
+        finally:
+            self.scan_pub.publish(Int32(data=0))
 
     def drive(self):
-        """Run every route segment for its prescribed simulation duration."""
-        self.wait_until(
-            lambda: self.stats is not None and self.cmd_vel_pub_.get_subscription_count() > 0
-            and self.world_control.service_is_ready()
-            and (not self.use_pose_feedback or self.pose is not None),
-            15,
-            'Start sim353 and wait for the robot and ROS bridge before running the controller.',
-        )
-        was_paused = self.stats.paused
-        if not was_paused:
-            self.control_world(pause=True)
+        """Run the preset moves, then stop the robot and the competition timer."""
+        self.wait_for_start()
         started = False
+        resume_world = False
         try:
-            self.wait_until(lambda: self.stats.paused, 3, 'Gazebo did not pause.')
-            self.score_pub_.publish(String(data='Team6ix,multi21,0,nothing'))
-            started = True
-            if self.use_pose_feedback:
-                self.follow_waypoints()
+            if self.fixed_steps:
+                resume_world = not self.stats.paused
+                if resume_world:
+                    self.control_world(pause=True)
+                self.wait_until(lambda: self.stats.paused, 5.0, 'Gazebo did not pause.')
+                stamp = self.stats.sim_time
+                if stamp.sec == 0 and stamp.nanosec == 0:
+                    # The route was calibrated with this settling period at the standard spawn.
+                    self.hold_move(FRESH_WORLD_SETTLE)
+                stamp = self.stats.sim_time
+                now = stamp.sec * NANOSECONDS_PER_SECOND + stamp.nanosec
             else:
-                self.replay_timed_route()
+                now = self.sim_time_ns
+
+            self.round_deadline = now + round(ROUND_LIMIT * NANOSECONDS_PER_SECOND)
+            if not self.mountain_only:
+                self.score_timer(0)
+                started = True
+            self.hold_move(0.20)
+            route = MOUNTAIN_ROUTE if self.mountain_only else COURSE_ROUTE
+            for section, moves in route:
+                self.get_logger().info(section)
+                for move in moves:
+                    if move.board is None:
+                        self.hold_move(move.seconds, move.forward, move.turn)
+                    else:
+                        self.scan(move.board, move.seconds)
+            self.hold_move(0.25)
+            self.get_logger().info('Timed course replay finished.')
         finally:
             try:
                 self.send_move(0.0, 0.0)
-            finally:
                 if started:
-                    self.score_pub_.publish(String(data='Team6ix,multi21,-1,nothing'))
-                if not was_paused:
+                    self.score_timer(-1)
+                    self.score_pub.wait_for_all_acked(Duration(seconds=0.5))
+                self.cmd_vel_pub.wait_for_all_acked(Duration(seconds=0.5))
+            finally:
+                if resume_world:
                     self.control_world(pause=False)
 
 
 def main():
-    """Run the timed course driver."""
+    """Run the competition controller."""
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    driver = Driver_Node()
+    driver = DriverNode()
     try:
         driver.drive()
     except KeyboardInterrupt:

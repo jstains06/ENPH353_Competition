@@ -60,3 +60,10 @@ PY
     _sim353_training_request set_pose gz.msgs.Pose "$request" || return
     printf 'Placed my_robot at x=%s, y=%s, z=%s, yaw=%s degrees.\n' "$1" "$2" "${4-0.1}" "$3"
 }
+
+# Practice the climb from the pink line at the base of the mountain.
+sim353-mountain() {
+    ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{}' >/dev/null || return
+    sim353-place 3.981 2.306 180 || return
+    ros2 launch controller_pkg control.launch.xml mountain_only:=true fixed_steps:=true
+}

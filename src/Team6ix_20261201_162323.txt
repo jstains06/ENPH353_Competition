@@ -1,0 +1,20 @@
+16:22:26.934: Clue SIZE: 0003
+16:22:26.934: Clue VICTIM: PIT CREQ
+16:22:26.935: Clue CRIME: SABOTAGE
+16:22:26.936: Clue TIME: LAP66
+16:22:26.936: Clue PLACE: DRS ZONE
+16:22:26.937: Clue MOTIVE: FAME N GLORY
+16:22:26.937: Clue WEAPON: TORQUE HEX
+16:22:26.937: Clue BANDIT: DRIFT KING
+16:23:23.956: Message received: Team6ix,multi21,0,NA
+16:23:23.969: Timer started.
+16:23:23.976: First command velocity received.
+16:24:50.967: Penalties total: -2 pts
+16:24:50.969: Team total: -2 pts
+16:24:50.980: Penalty: respawn: -2 pts
+16:25:00.866: Penalties total: -4 pts
+16:25:00.867: Team total: -4 pts
+16:25:00.871: Penalty: off road: -2 pts
+16:25:03.360: Message received: Team6ix,multi21,-1,NA
+16:25:03.366: Timer stopped: 83.88 sec sim time (real time: 99.0sec).
+16:25:03.367: Updating story ...

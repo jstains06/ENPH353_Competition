@@ -1,11 +1,13 @@
 """Regression checks for sampled bridge steering and the tunnel checkpoint."""
 
 from types import SimpleNamespace
+from unittest.mock import ANY, Mock, call
 
 import numpy as np
 from sensor_msgs.msg import Image
 
 from controller_pkg.bridge_drive import BridgePID, BridgeView, observe_bridge
+from controller_pkg import test_controller as controller
 from controller_pkg.test_controller import DriverNode
 from controller_pkg.tunnel_approach import (
     LineView,
@@ -89,3 +91,21 @@ def test_practice_stop_accepts_the_entrance_before_the_climb_is_aligned():
     assert at_tunnel_checkpoint(view)
     assert not approach_line(view)[2]
     assert not at_tunnel_checkpoint(LineView(0.13, 0.28, -0.38))
+
+
+def test_clue_scan_is_followed_by_timed_tunnel_entry_and_respawn(monkeypatch):
+    """The tunnel handoff needs only a timed drive after the clue scan."""
+    monkeypatch.setattr(controller, 'COURSE_ROUTE', ((controller.OPEN_GROUND_SECTION, ()),))
+    driver = Mock(bridge_vision=True, stop_at_tunnel=False)
+    driver.get_logger = Mock(name='get_logger')
+
+    DriverNode.drive_course(driver)
+
+    assert driver.method_calls == [
+        call.approach_tunnel(),
+        call.hold_move(ANY, 0.0, 1.6),
+        call.scan(7, ANY),
+        call.hold_move(ANY, 0.0, -1.6),
+        call.hold_move(controller.TUNNEL_ENTRY_SECONDS, controller.TUNNEL_ENTRY_SPEED),
+        call.climb_mountain(),
+    ]

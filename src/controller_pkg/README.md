@@ -37,13 +37,13 @@ On any machine running `signboard_vision_node`, create the system-site-packages 
     ros2 launch controller_pkg competition.launch.py team_id:=FizzBot password:=pw123
 
 The driving node samples one in three camera frames during the water crossing.
-It uses the pink dirt-exit and tunnel lines for alignment after the crossing.
-After scanning clue 7, the driver aims for the middle of the tunnel and
-checks the camera for a close view of the arch. It respawns on the pink line
-outside the entrance, facing west. The climb uses velocity commands timed
-by the simulation clock. At the summit the camera centers the final clue
-before the robot parks for the scan.
-For practice, use `stop_at_tunnel:=true` to stop before the timed climb.
+It aligns at the dirt exit stripe and approaches clue 7 using timed moves.
+After scanning clue 7, the robot turns back toward the tunnel and drives
+straight for a fixed simulation duration aimed at the middle of the tunnel.
+It then respawns on the pink line outside the entrance, facing west.
+The climb uses velocity commands timed by the simulation clock. At the
+summit the camera centers the final clue before the robot parks for the scan.
+For practice, use `stop_at_tunnel:=true` to stop after the clue 7 scan.
 Use `mountain_only:=true` to respawn directly on the pink line and practice the climb.
 Use `bridge_vision:=false` to compare against the original timed route.
 These arguments also work with `control.launch.xml` for driving without the

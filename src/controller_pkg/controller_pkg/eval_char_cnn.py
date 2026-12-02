@@ -1,14 +1,8 @@
 import os
-import sys
 import glob
 import time
 import cv2
 import numpy as np
-
-# Import Phase 1 and Phase 2 entry points
-sys.path.insert(0, os.path.expanduser("~"))
-from detect_and_warp import detect_and_warp_frame
-from segment_chars import segment_board_characters
 
 CLASSES = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 MODEL_PATH = os.path.expanduser("~/models/char_cnn_36cls.tflite")
@@ -146,6 +140,13 @@ def render_phase3_debug(
 
 
 if __name__ == "__main__":
+    if __package__:
+        from .detect_and_warp import detect_and_warp_frame
+        from .segment_chars import segment_board_characters
+    else:
+        from detect_and_warp import detect_and_warp_frame
+        from segment_chars import segment_board_characters
+
     clf = CharCNNClassifier(MODEL_PATH)
     print(f"Loaded {MODEL_PATH} via {clf.backend}")
 

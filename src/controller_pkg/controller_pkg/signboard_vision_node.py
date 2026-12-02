@@ -98,13 +98,7 @@ class SignboardVisionNode(Node):
         self.last_latency_ms: float = 0.0
         self.frame_count: int = 0
 
-<<<<<<< Updated upstream
-        # Publishers
-        self.score_pub = self.create_publisher(String, "/score_tracker", 10)
-=======
-        # Publishers: competition score tracker, partner slow-down handshake, and debug view
         self.score_pub = self.create_publisher(String, submission_topic, 10)
->>>>>>> Stashed changes
         self.board_in_view_pub = self.create_publisher(Bool, "/vision/board_in_view", 10)
         self.obstacle_clear_pub = self.create_publisher(Bool, "/vision/obstacle_clear", 10)
         self.debug_img_pub = self.create_publisher(Image, "/vision/debug_image", 1)

@@ -16,7 +16,7 @@ from ros_gz_interfaces.msg import WorldStatistics
 from ros_gz_interfaces.srv import ControlWorld
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import Image
-from std_msgs.msg import Int32, String
+from std_msgs.msg import Bool, Int32, String
 
 from .bridge_drive import (
     BridgePID,
@@ -53,10 +53,6 @@ BANK_APPROACH_SECONDS = 2.65
 BANK_APPROACH_SPEED = 0.23
 MIN_CROSSING_TRAVEL = 1.95
 
-# A camera callback running in this process can set this flag to True.
-traffic_clear = True
-
-
 class DriverNode(Node):
     """Drive from the standard spawn using only the competition interfaces."""
 
@@ -81,6 +77,11 @@ class DriverNode(Node):
         self.bridge_frame = None
         self.bridge_sample_stamp = None
         self.image_bridge = CvBridge()
+        self.traffic_clear = False
+        self.obstacle_mode_pub = self.create_publisher(String, '/nav/obstacle_mode', 10)
+        self.obstacle_clear_sub = self.create_subscription(
+            Bool, '/vision/obstacle_clear', self.on_obstacle_clear, 10
+        )
         self.stats = None
         self.relayed_move = None
         if self.fixed_steps:
@@ -225,18 +226,30 @@ class DriverNode(Node):
         finally:
             self.scan_pub.publish(Int32(data=0))
 
+    def on_obstacle_clear(self, message):
+        """Receive clearance status from signboard_vision_node."""
+        self.traffic_clear = bool(message.data)
+
     def wait_for_traffic(self, location, seconds):
-        """Stop and poll the camera flag, with a timed release for testing."""
-        global traffic_clear
-        traffic_clear = False
-        self.get_logger().info(f'Waiting for traffic at the {location}.')
-        self.hold_move(TRAFFIC_CHECK_INTERVAL)
-        for _ in range(1, round(seconds / TRAFFIC_CHECK_INTERVAL)):
-            if traffic_clear:
-                return
-            self.wait_for_sim(TRAFFIC_CHECK_INTERVAL)
-        # Temporary stand-in for the camera clearing the crossing.
-        traffic_clear = True
+        """Hold stopped at traffic_stop until /vision/obstacle_clear reports True."""
+        mode = 'pedestrian' if 'crosswalk' in location.lower() else 'truck'
+        default_wait = 12.0 if mode == 'pedestrian' else 34.0
+        max_wait = max(float(seconds), default_wait)
+        self.traffic_clear = False
+        self.get_logger().info(f'Waiting for traffic at the {location} (mode={mode}, timeout={max_wait:.1f}s).')
+        self.obstacle_mode_pub.publish(String(data=mode))
+        try:
+            # Brief hold so vision node receives mode switch and resets gate before polling
+            self.hold_move(TRAFFIC_CHECK_INTERVAL)
+            self.traffic_clear = False
+            for _ in range(1, round(max_wait / TRAFFIC_CHECK_INTERVAL)):
+                if self.traffic_clear:
+                    self.get_logger().info(f'Obstacle clear at {location}; resuming route.')
+                    return
+                self.wait_for_sim(TRAFFIC_CHECK_INTERVAL)
+            self.get_logger().warn(f'Obstacle timeout at {location}; resuming route.')
+        finally:
+            self.obstacle_mode_pub.publish(String(data='none'))
 
     def sim_seconds(self):
         """Return the advancing simulator time in either driving mode."""

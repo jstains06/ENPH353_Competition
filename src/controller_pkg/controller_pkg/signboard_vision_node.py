@@ -31,6 +31,7 @@ from controller_pkg.clue_tracker import (
 )
 from controller_pkg.detect_and_warp import detect_and_warp_frame
 from controller_pkg.eval_char_cnn import CharCNNClassifier
+from controller_pkg.obstacle_detector import CrosswalkGate, GateStatus, TJunctionPassGate
 from controller_pkg.segment_chars import segment_board_characters
 
 
@@ -47,12 +48,11 @@ def resolve_default_model_path() -> str:
 
 
 class SignboardVisionNode(Node):
-    """Live ROS2 signboard detection, character CNN inference, and /score_tracker node."""
+    """Live ROS2 signboard detection, character CNN inference, obstacle gates, and /score_tracker node."""
 
     def __init__(self) -> None:
         super().__init__("signboard_vision_node")
 
-        # Configurable runtime parameters (manage_timer=False when DriverNode sends 0,NA / -1,NA)
         self.declare_parameter("team_id", "Team6ix")
         self.declare_parameter("password", "multi21")
         self.declare_parameter("model_path", resolve_default_model_path())
@@ -82,6 +82,13 @@ class SignboardVisionNode(Node):
             cooldown_sec=0.18,
         )
 
+        # On-demand obstacle clearance gates (active only when /nav/obstacle_mode != "none")
+        self.crosswalk_gate = CrosswalkGate()
+        self.tjunction_gate = TJunctionPassGate()
+        self.obstacle_mode: str = "none"
+        self.obstacle_clear_logged: bool = False
+        self.last_obstacle_state: str = ''
+
         self.bridge = CvBridge()
         self.sim_time_sec: float = 0.0
         self.stop_sent: bool = False
@@ -89,12 +96,13 @@ class SignboardVisionNode(Node):
         self.last_latency_ms: float = 0.0
         self.frame_count: int = 0
 
-        # Publishers: competition score tracker, partner slow-down handshake, and debug view
+        # Publishers
         self.score_pub = self.create_publisher(String, "/score_tracker", 10)
         self.board_in_view_pub = self.create_publisher(Bool, "/vision/board_in_view", 10)
+        self.obstacle_clear_pub = self.create_publisher(Bool, "/vision/obstacle_clear", 10)
         self.debug_img_pub = self.create_publisher(Image, "/vision/debug_image", 1)
 
-        # Subscriptions: non-blocking latest-frame camera stream, Gazebo /clock, optional stop
+        # Subscriptions
         self.cam_sub = self.create_subscription(
             Image, "/camera/image_raw", self._camera_callback, qos_profile_sensor_data
         )
@@ -104,20 +112,40 @@ class SignboardVisionNode(Node):
         self.stop_sub = self.create_subscription(
             Bool, "/vision/stop_run", self._stop_run_callback, 10
         )
+        self.obstacle_mode_sub = self.create_subscription(
+            String, "/nav/obstacle_mode", self._obstacle_mode_callback, 10
+        )
 
-        # Start competition timer (0,NA) only if this node owns timer lifecycle
         now_wall = time.monotonic()
         self.sub_queue.mark_publisher_ready(now=now_wall)
         if self.manage_timer:
             self.sub_queue.enqueue_start(now=now_wall)
 
-        # 50 Hz non-blocking timer to drain /score_tracker messages with >= 180 ms spacing
         self.queue_timer = self.create_timer(0.02, self._flush_score_queue)
 
         self.get_logger().info(
             f"SignboardVisionNode ready | team='{team_id}' | manage_timer={self.manage_timer} | "
             f"model='{model_path}'"
         )
+
+    def _obstacle_mode_callback(self, msg: String) -> None:
+        new_mode = msg.data.strip().lower() or "none"
+        if new_mode == self.obstacle_mode:
+            return
+        self.obstacle_mode = new_mode
+        self.obstacle_clear_logged = False
+        self.last_obstacle_state = ''
+        if new_mode == "pedestrian":
+            self.crosswalk_gate.reset()
+            self.obstacle_clear_pub.publish(Bool(data=False))
+            self.get_logger().info("Obstacle gate armed: pedestrian (CrosswalkGate)")
+        elif new_mode == "truck":
+            self.tjunction_gate.reset()
+            self.obstacle_clear_pub.publish(Bool(data=False))
+            self.get_logger().info("Obstacle gate armed: truck (TJunctionPassGate)")
+        else:
+            self.obstacle_clear_pub.publish(Bool(data=True))
+            self.get_logger().info("Obstacle gate disarmed (none)")
 
     def _clock_callback(self, msg: Clock) -> None:
         self.sim_time_sec = float(msg.clock.sec) + float(msg.clock.nanosec) * 1e-9
@@ -157,14 +185,24 @@ class SignboardVisionNode(Node):
             self.get_logger().warn(f"cv_bridge conversion failed: {exc}")
             return
 
+        # Optional gated obstacle check (0.0 ms overhead while obstacle_mode == "none")
+        obs_status: Optional[GateStatus] = None
+        now_t = self.sim_time_sec if self.sim_time_sec > 0.0 else time.monotonic()
+        if self.obstacle_mode in ("pedestrian", "truck"):
+            gate = self.crosswalk_gate if self.obstacle_mode == "pedestrian" else self.tjunction_gate
+            obs_status = gate.update(frame_bgr, now_t)
+            self.obstacle_clear_pub.publish(Bool(data=obs_status.clear))
+            if obs_status.state != self.last_obstacle_state:
+                self.last_obstacle_state = obs_status.state
+                self.get_logger().info(f"Obstacle state -> {obs_status.detail}")
+
         # Phase 1: HSV blue mask + quad detection + 320x256 perspective warp
-        boards, rejected = detect_and_warp_frame(frame_bgr, collect_debug=False)
+        boards, _ = detect_and_warp_frame(frame_bgr, collect_debug=False)
 
         unlocked_board_in_view = False
         primary_debug: Optional[dict] = None
 
         for idx, board in enumerate(boards):
-            # Phase 2: Inner banner crop + character segmentation -> (32, 32) tiles
             seg = segment_board_characters(board["warped"])
             top_chars = seg["top_chars"]
             bot_chars = seg["bottom_chars"]
@@ -175,13 +213,11 @@ class SignboardVisionNode(Node):
                     primary_debug = {"board": board, "seg": seg, "read_label": "segmenting..."}
                 continue
 
-            # Phase 3: Single batched 36-class TFLite CNN forward pass
             n_top = len(top_chars)
             all_probs = self.classifier.predict_batch(top_chars + bot_chars)
             top_probs = all_probs[:n_top]
             bot_probs = all_probs[n_top:]
 
-            # Decode current frame read for debug display and lock status check
             raw_top, top_confs = decode_softmax_row(top_probs)
             raw_bot, bot_confs = decode_softmax_row(bot_probs)
             matched_id = match_clue_header(raw_top, top_confs)
@@ -190,7 +226,6 @@ class SignboardVisionNode(Node):
             if matched_id is None or not self._is_clue_already_locked(matched_id):
                 unlocked_board_in_view = True
 
-            # Phase 4: Temporal consensus voting & overwrite gating
             locked = self.tracker.observe_from_probs(top_probs, bot_probs, board["area"])
             if locked is not None:
                 clue_id, clue_val = locked
@@ -212,20 +247,18 @@ class SignboardVisionNode(Node):
                     "read_label": f"{id_tag} -> {val_tag}",
                 }
 
-        # Publish partner slow-down signal
         self.board_in_view_pub.publish(Bool(data=unlocked_board_in_view))
-
         self.last_latency_ms = (time.perf_counter() - t0) * 1000.0
 
-        # Render and publish debug image only when rqt_image_view / a subscriber is attached
         now_wall = time.monotonic()
         if (
             self.debug_img_pub.get_subscription_count() > 0
             and (now_wall - self.last_debug_wall) >= self.min_debug_period
         ):
             self.last_debug_wall = now_wall
+            base_vis = obs_status.overlay if obs_status is not None else frame_bgr
             vis = self._render_debug_frame(
-                frame_bgr, boards, primary_debug, unlocked_board_in_view
+                base_vis, boards, primary_debug, unlocked_board_in_view
             )
             dbg_msg = self.bridge.cv2_to_imgmsg(vis, encoding="bgr8")
             dbg_msg.header = msg.header
@@ -280,10 +313,10 @@ class SignboardVisionNode(Node):
         hud_color = (0, 220, 255) if board_in_view else (200, 200, 200)
         hud_text = (
             f"dt:{self.last_latency_ms:.1f}ms | sim:{self.sim_time_sec:.1f}s | "
-            f"slow:{int(board_in_view)}"
+            f"obs:{self.obstacle_mode}"
         )
         cv2.putText(
-            vis, hud_text, (w - 315, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, hud_color, 2
+            vis, hud_text, (w - 340, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.5, hud_color, 2
         )
 
         summary = self.tracker.summary()

@@ -27,6 +27,10 @@ NANOSECONDS_PER_SECOND = 1_000_000_000
 WORLD = '/world/fast_world'
 STEP_SECONDS = 0.005  # max_step_size in fast_empty.sdf
 FRESH_WORLD_SETTLE = 8.0
+TRAFFIC_CHECK_INTERVAL = 0.1
+
+# A camera callback running in this process can set this flag to True.
+traffic_clear = True
 
 
 class DriverNode(Node):
@@ -191,6 +195,19 @@ class DriverNode(Node):
         finally:
             self.scan_pub.publish(Int32(data=0))
 
+    def wait_for_traffic(self, location, seconds):
+        """Stop and poll the camera flag, with a timed release for testing."""
+        global traffic_clear
+        traffic_clear = False
+        self.get_logger().info(f'Waiting for traffic at the {location}.')
+        self.hold_move(TRAFFIC_CHECK_INTERVAL)
+        for _ in range(1, round(seconds / TRAFFIC_CHECK_INTERVAL)):
+            if traffic_clear:
+                return
+            self.wait_for_sim(TRAFFIC_CHECK_INTERVAL)
+        # Temporary stand-in for the camera clearing the crossing.
+        traffic_clear = True
+
     def drive(self):
         """Run the preset moves, then stop the robot and the competition timer."""
         self.wait_for_start()
@@ -220,10 +237,12 @@ class DriverNode(Node):
             for section, moves in route:
                 self.get_logger().info(section)
                 for move in moves:
-                    if move.board is None:
-                        self.hold_move(move.seconds, move.forward, move.turn)
-                    else:
+                    if move.traffic_stop is not None:
+                        self.wait_for_traffic(move.traffic_stop, move.seconds)
+                    elif move.board is not None:
                         self.scan(move.board, move.seconds)
+                    else:
+                        self.hold_move(move.seconds, move.forward, move.turn)
             self.hold_move(0.25)
             self.get_logger().info('Timed course replay finished.')
         finally:

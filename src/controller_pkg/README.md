@@ -49,6 +49,11 @@ Use `bridge_vision:=false` to compare against the original timed route.
 These arguments also work with `control.launch.xml` for driving without the
 signboard reader.
 
+During an active round, press `r` in Gazebo to reset to the starting box and
+replay the driving route. The competition clock keeps running and submitted
+clues carry over. If driving stops after a navigation error, the controller
+waits for a reset until the round expires.
+
 The competition launch reads `/camera/image_raw` and `/clock` from the
 simulator. The driver uses Gazebo's pose service for the pink-line respawn.
 The Gazebo Harmonic Python packages `python3-gz-msgs10` and

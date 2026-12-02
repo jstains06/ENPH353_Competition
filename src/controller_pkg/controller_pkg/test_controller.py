@@ -2,12 +2,14 @@
 """Drive the competition route with timed moves and camera steering at the bridge."""
 
 from contextlib import contextmanager
+from threading import Event
 from time import monotonic, sleep
 
 import cv2
 from cv_bridge import CvBridge, CvBridgeError
 from geometry_msgs.msg import Twist
 from gz.msgs10.boolean_pb2 import Boolean
+from gz.msgs10.int32_pb2 import Int32 as KeyPress
 from gz.msgs10.pose_pb2 import Pose
 from gz.transport13 import Node as GazeboNode
 import rclpy
@@ -54,6 +56,7 @@ STARTUP_DELAY = 1.0
 CLOCK_TIMEOUT = 5.0
 COMMAND_REFRESH = 0.15
 SCAN_SETTLE = 0.25
+RESET_SETTLE = 0.35
 ROUND_LIMIT = 239.0
 NANOSECONDS_PER_SECOND = 1_000_000_000
 WORLD = '/world/fast_world'
@@ -72,6 +75,14 @@ ROBOT_MODEL = 'my_robot'
 TUNNEL_ENTRY_SECONDS = 4.2
 TUNNEL_ENTRY_SPEED = 0.28
 FINAL_BOARD_TIMEOUT = 3.0
+
+
+class RouteRestart(Exception):
+    """Unwind the current route when the operator presses the reset key."""
+
+
+class RouteBlocked(RuntimeError):
+    """Stop driving until the operator resets or the round expires."""
 
 
 class DriverNode(Node):
@@ -93,6 +104,10 @@ class DriverNode(Node):
         self.last_clock_update = None
         self.next_refresh = None
         self.round_deadline = None
+        self.reset_requested = Event()
+        # The GUI sends the operator's key to the driver and the spawn reset plugin.
+        self.keyboard = GazeboNode()
+        self.keyboard.subscribe(KeyPress, '/keyboard/keypress', self.on_keypress)
         self.fixed_steps = self.declare_parameter('fixed_steps', False).value
         self.mountain_only = self.declare_parameter('mountain_only', False).value
         self.bridge_vision = self.declare_parameter('bridge_vision', True).value
@@ -112,6 +127,17 @@ class DriverNode(Node):
             self.create_subscription(WorldStatistics, f'{WORLD}/stats', self.on_stats, 10)
             self.create_subscription(Twist, '/model/my_robot/cmd_vel', self.on_relayed_move, 10)
 
+    def on_keypress(self, message):
+        """Record a reset from the Gazebo GUI's transport thread."""
+        if message.data in (ord('r'), ord('R')):
+            self.reset_requested.set()
+
+    def check_route_reset(self):
+        """Abort the active route while leaving the competition round open."""
+        if self.round_deadline is not None and self.reset_requested.is_set():
+            self.reset_requested.clear()
+            raise RouteRestart
+
     def on_stats(self, message):
         """Keep the latest iteration count from Gazebo."""
         self.stats = message
@@ -124,6 +150,9 @@ class DriverNode(Node):
         """Process ROS messages while waiting for Gazebo."""
         deadline = monotonic() + seconds
         while not ready():
+            if self.reset_requested.is_set() and (self.move.linear.x or self.move.angular.z):
+                # Keep already queued physics steps stationary after the reset.
+                self.send_move(0.0, 0.0)
             if monotonic() >= deadline:
                 raise RuntimeError(error)
             rclpy.spin_once(self, timeout_sec=0.05)
@@ -140,7 +169,7 @@ class DriverNode(Node):
             raise RuntimeError(error)
 
     def on_clock(self, message):
-        """Track simulation time and detect a reset during the route."""
+        """Track simulation time and reject a rewind of the competition clock."""
         stamp = message.clock
         sim_time_ns = stamp.sec * NANOSECONDS_PER_SECOND + stamp.nanosec
         if (self.round_deadline is not None and self.sim_time_ns is not None
@@ -159,6 +188,7 @@ class DriverNode(Node):
 
     def wait_for_sim(self, seconds):
         """Hold the current command for the requested simulation duration."""
+        self.check_route_reset()
         if self.fixed_steps:
             stamp = self.stats.sim_time
             now = stamp.sec * NANOSECONDS_PER_SECOND + stamp.nanosec
@@ -175,10 +205,12 @@ class DriverNode(Node):
             )
             # The stats message can arrive before the last physics step has finished.
             sleep(0.012)
+            self.check_route_reset()
             return
 
         end = min(self.sim_time_ns + round(seconds * NANOSECONDS_PER_SECOND), self.round_deadline)
         while self.sim_time_ns < end:
+            self.check_route_reset()
             now = monotonic()
             if now - self.last_clock_update >= CLOCK_TIMEOUT:
                 raise RuntimeError('No advancing /clock messages for five seconds.')
@@ -187,13 +219,16 @@ class DriverNode(Node):
             rclpy.spin_once(self, timeout_sec=0.05)
         if self.sim_time_ns >= self.round_deadline:
             raise RuntimeError('The route reached the competition time limit.')
+        self.check_route_reset()
 
     def hold_move(self, seconds, forward=0.0, turn=0.0):
         """Send a velocity command for a fixed simulation duration."""
+        self.check_route_reset()
         self.relayed_move = None
         self.send_move(forward, turn)
         if self.fixed_steps:
             def delivered():
+                self.check_route_reset()
                 if self.relayed_move == (forward, turn):
                     return True
                 if monotonic() >= self.next_refresh:
@@ -310,7 +345,7 @@ class DriverNode(Node):
                             return
                     previous = stamp, view
                 self.hold_move(TRAFFIC_CHECK_INTERVAL)
-        raise RuntimeError(f'The camera did not confirm that the {location} was clear.')
+        raise RouteBlocked(f'The camera did not confirm that the {location} was clear.')
 
     def sim_seconds(self):
         """Return the advancing simulator time in either driving mode."""
@@ -359,7 +394,7 @@ class DriverNode(Node):
             self.hold_move(CONTROL_PERIOD)
             sample = self.next_bridge_view()
         if sample is None:
-            raise RuntimeError('The bridge camera did not provide a fresh frame.')
+            raise RouteBlocked('The bridge camera did not provide a fresh frame.')
 
         for move in moves:
             # The approach replay can get the bridge into view. Require a visual lock
@@ -374,7 +409,7 @@ class DriverNode(Node):
                 self.hold_move(step, move.forward, move.turn)
                 remaining -= step
                 sample = self.next_bridge_view()
-        raise RuntimeError('Bridge edges did not come into view on the approach.')
+        raise RouteBlocked('Bridge edges did not come into view on the approach.')
 
     @contextmanager
     def sampled_camera(self):
@@ -436,12 +471,12 @@ class DriverNode(Node):
                         clear_frames = 0
                         speed, turn = 0.0, 0.0
                 if now - last_valid > BRIDGE_LOSS_TIMEOUT:
-                    raise RuntimeError('Lost the bridge edges. The robot stopped.')
+                    raise RouteBlocked('Lost the bridge edges. The robot stopped.')
                 if now - last_valid > MAX_FRAME_AGE:
                     speed, turn = 0.0, 0.0
                 self.hold_move(CONTROL_PERIOD, speed, turn)
                 travel += speed * (self.sim_seconds() - now)
-            raise RuntimeError('The camera did not confirm a bridge exit in time.')
+            raise RouteBlocked('The camera did not confirm a bridge exit in time.')
 
     def align_at_dirt_exit(self):
         """Use the camera to turn perpendicular to the dirt exit stripe."""
@@ -471,13 +506,13 @@ class DriverNode(Node):
                         aligned_frames = 0
                 if last_valid is None:
                     if now - start > 3.4:
-                        raise RuntimeError('Dirt exit line did not come into view.')
+                        raise RouteBlocked('Dirt exit line did not come into view.')
                 elif now - last_valid > 2.0:
-                    raise RuntimeError('Lost sight of the dirt exit line.')
+                    raise RouteBlocked('Lost sight of the dirt exit line.')
                 elif now - last_sample > MAX_FRAME_AGE:
                     speed, turn = 0.0, 0.0
                 self.hold_move(CONTROL_PERIOD, speed, turn)
-            raise RuntimeError('The robot did not align at the dirt exit in time.')
+            raise RouteBlocked('The robot did not align at the dirt exit in time.')
 
     def approach_tunnel(self):
         """Cross to the tunnel on timed moves from the dirt exit reference."""
@@ -504,11 +539,12 @@ class DriverNode(Node):
         request = Pose(name=ROBOT_MODEL)
         request.position.x, request.position.y, request.position.z = MOUNTAIN_SPAWN
         request.orientation.z = 1.0
+        self.check_route_reset()
         ok, response = GazeboNode().request(
             f'{WORLD}/set_pose/blocking', request, Pose, Boolean, 5000,
         )
         if not ok or not response.data:
-            raise RuntimeError('Gazebo did not confirm the pink-line respawn.')
+            raise RouteBlocked('Gazebo did not confirm the pink-line respawn.')
         self.hold_move(0.55)
         self.get_logger().info('Respawned on the tunnel pink line, facing west.')
 
@@ -560,7 +596,7 @@ class DriverNode(Node):
             if self.sim_seconds() - last_frame > MAX_FRAME_AGE:
                 turn = 0.0
             self.hold_move(CONTROL_PERIOD, turn=turn)
-        raise RuntimeError('The camera could not confirm clue 8 at the end of the climb.')
+        raise RouteBlocked('The camera could not confirm clue 8 at the end of the climb.')
 
     def drive_course(self):
         """Replay the route until its mountain handoff."""
@@ -587,6 +623,27 @@ class DriverNode(Node):
             else:
                 self.replay_moves(moves)
 
+    def drive_attempts(self):
+        """Run from the start after each reset within the same competition round."""
+        run_route = self.climb_mountain if self.mountain_only else self.drive_course
+        settle = 0.20
+        while True:
+            try:
+                try:
+                    self.hold_move(settle)
+                    run_route()
+                    self.hold_move(0.25)
+                    return
+                except RouteBlocked as error:
+                    self.send_move(0.0, 0.0)
+                    self.get_logger().warning(f'{error} Press R in Gazebo to restart driving.')
+                    while True:
+                        self.hold_move(0.20)
+            except RouteRestart:
+                self.send_move(0.0, 0.0)
+                self.get_logger().info('Gazebo reset received. Restarting the driving route.')
+                settle = RESET_SETTLE
+
     def drive(self):
         """Run the course, then stop the robot and the competition timer."""
         self.wait_for_start()
@@ -612,12 +669,7 @@ class DriverNode(Node):
                 self.score_timer(0)
                 self.scoring_active = True
                 started = True
-            self.hold_move(0.20)
-            if self.mountain_only:
-                self.climb_mountain()
-            else:
-                self.drive_course()
-            self.hold_move(0.25)
+            self.drive_attempts()
             self.get_logger().info('Course drive finished.')
         finally:
             try:
@@ -644,6 +696,7 @@ def main():
         driver.get_logger().error(str(error))
         raise SystemExit(1) from error
     finally:
+        driver.keyboard.unsubscribe('/keyboard/keypress')
         driver.destroy_node()
         rclpy.shutdown()
 

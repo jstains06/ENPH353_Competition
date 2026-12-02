@@ -1,0 +1,16 @@
+# ROS2 / colcon build artifacts
+build/
+install/
+log/
+
+# Python caches & packaging metadata
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Score tracker runtime logs
+*.txt
+
+# Local debug folders
+*_debug/
+test_frames/

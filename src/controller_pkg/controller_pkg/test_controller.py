@@ -5,8 +5,12 @@ from contextlib import contextmanager
 from math import copysign
 from time import monotonic, sleep
 
+import cv2
 from cv_bridge import CvBridge, CvBridgeError
 from geometry_msgs.msg import Twist
+from gz.msgs10.boolean_pb2 import Boolean
+from gz.msgs10.pose_pb2 import Pose
+from gz.transport13 import Node as GazeboNode
 import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -16,18 +20,31 @@ from ros_gz_interfaces.msg import WorldStatistics
 from ros_gz_interfaces.srv import ControlWorld
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import Image
-from std_msgs.msg import Bool, Int32, String
+from std_msgs.msg import Int32, String
 
 from .bridge_drive import (
     BridgePID,
     CAMERA_RATE,
     CONTROL_PERIOD,
     FRAME_STRIDE,
+    IMAGE_HEIGHT,
+    IMAGE_WIDTH,
     MAX_FRAME_AGE,
     observe_bridge,
 )
-from .course_route import COURSE_ROUTE, OPEN_GROUND_SECTION, TUNNEL_SECTION, WATER_CROSSING
-from .mountain_route import MOUNTAIN_ROUTE
+from .course_route import (
+    COURSE_ROUTE,
+    FINAL_SCAN_SECONDS,
+    OPEN_GROUND_SECTION,
+    TUNNEL_SECTION,
+    WATER_CROSSING,
+)
+from .mountain_route import (
+    MOUNTAIN_MOVES,
+    MOUNTAIN_SPAWN,
+    observe_final_board,
+    tunnel_brick_fraction,
+)
 from .tunnel_approach import (
     TUNNEL_STANDOFF,
     approach_line,
@@ -47,18 +64,26 @@ STEP_SECONDS = 0.005  # max_step_size in fast_empty.sdf
 BRIDGE_SAMPLE_PERIOD = FRAME_STRIDE / CAMERA_RATE - STEP_SECONDS
 FRESH_WORLD_SETTLE = 8.0
 TRAFFIC_CHECK_INTERVAL = 0.1
+TRAFFIC_CLEAR_SECONDS = 0.55
+TRAFFIC_WAIT_TIMEOUT = 12.0
 BRIDGE_TIMEOUT = 25.0
 BRIDGE_LOSS_TIMEOUT = 2.2
 BANK_APPROACH_SECONDS = 2.65
 BANK_APPROACH_SPEED = 0.23
 MIN_CROSSING_TRAVEL = 1.95
+ROBOT_MODEL = 'my_robot'
+TUNNEL_MIDPOINT_FROM_LINE = 0.80
+TUNNEL_ENTRY_SPEED = 0.28
+MOUNTAIN_TIMEOUT = 70.0
 
 class DriverNode(Node):
-    """Drive from the standard spawn using only the competition interfaces."""
+    """Drive the course and handle the tunnel checkpoint respawn."""
 
     def __init__(self):
         super().__init__('driver_node')
         self.score_pub = self.create_publisher(String, '/score_tracker', 10)
+        self.scoring_active = False
+        self.create_subscription(String, '/clue_submission', self.forward_clue, 10)
         self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         # The team's clue reader can process camera frames while this topic is nonzero.
         self.scan_pub = self.create_publisher(Int32, '/clue_scan', 10)
@@ -77,11 +102,6 @@ class DriverNode(Node):
         self.bridge_frame = None
         self.bridge_sample_stamp = None
         self.image_bridge = CvBridge()
-        self.traffic_clear = False
-        self.obstacle_mode_pub = self.create_publisher(String, '/nav/obstacle_mode', 10)
-        self.obstacle_clear_sub = self.create_subscription(
-            Bool, '/vision/obstacle_clear', self.on_obstacle_clear, 10
-        )
         self.stats = None
         self.relayed_move = None
         if self.fixed_steps:
@@ -216,6 +236,11 @@ class DriverNode(Node):
         """Send a start or stop message to the score tracker."""
         self.score_pub.publish(String(data=f'{self.team},{self.password},{clue_id},NA'))
 
+    def forward_clue(self, message):
+        """Keep clue submissions between the timer messages on one publisher."""
+        if self.scoring_active:
+            self.score_pub.publish(message)
+
     def scan(self, board, seconds):
         """Let the robot settle before signaling a stationary clue view."""
         self.hold_move(SCAN_SETTLE)
@@ -226,30 +251,40 @@ class DriverNode(Node):
         finally:
             self.scan_pub.publish(Int32(data=0))
 
-    def on_obstacle_clear(self, message):
-        """Receive clearance status from signboard_vision_node."""
-        self.traffic_clear = bool(message.data)
-
     def wait_for_traffic(self, location, seconds):
-        """Hold stopped at traffic_stop until /vision/obstacle_clear reports True."""
-        mode = 'pedestrian' if 'crosswalk' in location.lower() else 'truck'
-        default_wait = 12.0 if mode == 'pedestrian' else 34.0
-        max_wait = max(float(seconds), default_wait)
-        self.traffic_clear = False
-        self.get_logger().info(f'Waiting for traffic at the {location} (mode={mode}, timeout={max_wait:.1f}s).')
-        self.obstacle_mode_pub.publish(String(data=mode))
-        try:
-            # Brief hold so vision node receives mode switch and resets gate before polling
-            self.hold_move(TRAFFIC_CHECK_INTERVAL)
-            self.traffic_clear = False
-            for _ in range(1, round(max_wait / TRAFFIC_CHECK_INTERVAL)):
-                if self.traffic_clear:
-                    self.get_logger().info(f'Obstacle clear at {location}; resuming route.')
-                    return
-                self.wait_for_sim(TRAFFIC_CHECK_INTERVAL)
-            self.get_logger().warn(f'Obstacle timeout at {location}; resuming route.')
-        finally:
-            self.obstacle_mode_pub.publish(String(data='none'))
+        """Wait for consecutive still camera views before entering the crossing."""
+        self.get_logger().info(f'Waiting for traffic at the {location}.')
+        if not self.bridge_vision:
+            self.hold_move(seconds)
+            return
+        with self.sampled_camera():
+            start = self.sim_seconds()
+            self.hold_move(SCAN_SETTLE)
+            self.bridge_frame = None
+            previous = None
+            clear_since = None
+            while self.sim_seconds() - start < TRAFFIC_WAIT_TIMEOUT:
+                sample = self.next_camera_frame()
+                if sample is not None:
+                    stamp, frame = sample
+                    view = cv2.resize(frame, (IMAGE_WIDTH, IMAGE_HEIGHT),
+                                      interpolation=cv2.INTER_AREA)
+                    view = view[55:145, 12:-12]
+                    view = cv2.GaussianBlur(cv2.cvtColor(view, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+                    if previous is not None:
+                        previous_stamp, previous_view = previous
+                        motion = cv2.absdiff(view, previous_view)
+                        motion = cv2.medianBlur(cv2.threshold(motion, 18, 255, cv2.THRESH_BINARY)[1], 3)
+                        if stamp - previous_stamp > MAX_FRAME_AGE or cv2.countNonZero(motion) >= 22:
+                            clear_since = None
+                        elif clear_since is None:
+                            clear_since = previous_stamp
+                        elif (stamp - clear_since >= TRAFFIC_CLEAR_SECONDS
+                              and self.sim_seconds() - start >= seconds):
+                            return
+                    previous = stamp, view
+                self.hold_move(TRAFFIC_CHECK_INTERVAL)
+        raise RuntimeError(f'The camera did not confirm that the {location} was clear.')
 
     def sim_seconds(self):
         """Return the advancing simulator time in either driving mode."""
@@ -454,6 +489,269 @@ class DriverNode(Node):
         entrance = self.align_on_line('Tunnel entrance', 0.45, tunnel=True)
         return max(0.0, min(0.40, TUNNEL_STANDOFF + entrance.forward))
 
+    def enter_tunnel(self, entrance_distance):
+        """Drive toward halfway and confirm a close view of the tunnel arch."""
+        travel = entrance_distance + TUNNEL_MIDPOINT_FROM_LINE
+        duration = travel / TUNNEL_ENTRY_SPEED
+        close_views = 0
+        with self.sampled_camera():
+            start = self.sim_seconds()
+            while self.sim_seconds() - start < duration + 0.60:
+                elapsed = self.sim_seconds() - start
+                sample = self.next_camera_frame()
+                if sample is not None and elapsed >= duration * 0.65:
+                    image = cv2.resize(sample[1], (IMAGE_WIDTH, IMAGE_HEIGHT),
+                                       interpolation=cv2.INTER_AREA)
+                    _, brick_fraction = observe_tunnel(image)
+                    if brick_fraction >= 0.28:
+                        close_views += 1
+                if elapsed >= duration and close_views >= 2:
+                    break
+                self.hold_move(CONTROL_PERIOD, TUNNEL_ENTRY_SPEED)
+        if close_views < 2:
+            raise RuntimeError('The camera did not confirm a close view of the tunnel.')
+        self.get_logger().info('Camera confirmed a close approach to the tunnel.')
+        self.hold_move(1.0)
+
+    def respawn_at_mountain(self):
+        """Place the stationary robot on the pink line using the respawn service."""
+        self.hold_move(0.25)
+        request = Pose(name=ROBOT_MODEL)
+        request.position.x, request.position.y, request.position.z = MOUNTAIN_SPAWN
+        request.orientation.z = 1.0
+        ok, response = GazeboNode().request(
+            f'{WORLD}/set_pose/blocking', request, Pose, Boolean, 5000,
+        )
+        if not ok or not response.data:
+            raise RuntimeError('Gazebo did not confirm the pink-line respawn.')
+        self.hold_move(0.55)
+        self.get_logger().info('Respawned on the tunnel pink line, facing west.')
+
+    def replay_moves(self, moves):
+        """Run a section's timed driving and clue stops."""
+        for move in moves:
+            if move.traffic_stop is not None:
+                self.wait_for_traffic(move.traffic_stop, move.seconds)
+            elif move.board is not None:
+                self.scan(move.board, move.seconds)
+            else:
+                self.hold_move(move.seconds, move.forward, move.turn)
+
+    def climb_mountain(self):
+        """Follow the tunnel opening and marked road using onboard camera frames."""
+        self.respawn_at_mountain()
+        with self.sampled_camera():
+            self.follow_mountain_road()
+        self.scan(8, FINAL_SCAN_SECONDS)
+
+    def follow_mountain_road(self):
+        """Use camera feedback on straight legs and timed left turns at the switchbacks."""
+        deadline = self.sim_seconds() + MOUNTAIN_TIMEOUT
+        for leg, (distance, turn_seconds) in enumerate(MOUNTAIN_LEGS, 1):
+            self.follow_mountain_leg(distance, leg, deadline)
+            if turn_seconds:
+                self.get_logger().info(f'Turning at mountain switchback {leg}.')
+                self.hold_move(turn_seconds, 0.23, 0.72)
+                self.hold_move(0.15)
+
+    def follow_mountain_leg(self, distance, leg, deadline):
+        """Center the camera on the road and time the current straight drive."""
+        last_frame = last_lane = last_motion = self.sim_seconds()
+        travelled = 0.0
+        previous_ground = None
+        in_tunnel = leg == 1
+        clear_views = 0
+        board_views = 0
+        speed, turn = 0.0, 0.0
+        while self.sim_seconds() < deadline:
+            now = self.sim_seconds()
+            sample = self.next_camera_frame()
+            if sample is not None:
+                last_frame, frame = sample
+                image = cv2.resize(frame, (IMAGE_WIDTH, IMAGE_HEIGHT),
+                                   interpolation=cv2.INTER_AREA)
+                ground = image[105:155, 55:185]
+                ground = cv2.GaussianBlur(cv2.cvtColor(ground, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+                if (previous_ground is None or speed < 0.10
+                        or cv2.mean(cv2.absdiff(ground, previous_ground))[0] > 1.8):
+                    last_motion = last_frame
+                previous_ground = ground
+                if in_tunnel:
+                    opening, brick = observe_tunnel(image)
+                    if opening is not None:
+                        speed, turn = 0.25, max(-1.0, min(1.0, -0.027 * opening))
+                    elif brick < 0.15:
+                        speed, turn = 0.21, 0.0
+                    clear_views = clear_views + 1 if brick < 0.15 and travelled > 0.70 else 0
+                    if clear_views >= 2:
+                        in_tunnel = False
+                        last_lane = now
+                        self.get_logger().info('Tunnel exit visible. Following the road.')
+                else:
+                    board = observe_final_board(image) if leg == len(MOUNTAIN_LEGS) else None
+                    if board is not None:
+                        board_views = board_views + 1 if abs(board) < 8 else 0
+                        if board_views >= 2:
+                            return
+                        speed, turn = 0.0, max(-1.0, min(1.0, -0.035 * board))
+                        last_lane = now
+                    else:
+                        board_views = 0
+                        lane = observe_road(image)
+                        if lane is not None and travelled < distance:
+                            last_lane = now
+                            desired = max(-0.80, min(0.80, -0.024 * lane))
+                            turn = 0.40 * turn + 0.60 * desired
+                            speed = 0.28 - 0.06 * abs(turn)
+                        elif travelled >= distance:
+                            speed, turn = 0.0, 0.25
+                        elif now - last_lane > 0.35:
+                            speed, turn = 0.15, 0.0
+            if travelled >= distance and leg < len(MOUNTAIN_LEGS):
+                return
+            if now - last_frame > MAX_FRAME_AGE:
+                speed, turn = 0.0, 0.0
+            if now - last_frame > 2.5:
+                raise RuntimeError('No fresh camera frames during the mountain climb.')
+            if not in_tunnel and now - last_lane > 2.5:
+                raise RuntimeError('Lost sight of the marked mountain road or final clue.')
+            if now - last_motion > 1.4:
+                raise RuntimeError('The camera stopped showing progress on the mountain road.')
+            self.hold_move(CONTROL_PERIOD, speed, turn)
+            travelled += speed * (self.sim_seconds() - now)
+        raise RuntimeError('The camera did not acquire clue 8 within the climb time.')
+
+    def drive_course(self):
+        """Replay the route until its mountain handoff."""
+        for section, moves in COURSE_ROUTE:
+            if section == TUNNEL_SECTION and self.stop_at_tunnel:
+                self.get_logger().info('Stopping before the timed tunnel climb.')
+                return
+            self.get_logger().info(section)
+            if section == WATER_CROSSING and self.bridge_vision:
+                self.cross_bridge(moves)
+            elif section == OPEN_GROUND_SECTION and self.bridge_vision:
+                entrance_distance = self.align_at_tunnel()
+                # Clue 7 is on the left as the robot faces the tunnel.
+                self.hold_move(0.40, 0.0, 1.6)
+                self.scan(7, 1.0)
+                self.hold_move(0.40, 0.0, -1.6)
+                if not self.stop_at_tunnel:
+                    self.enter_tunnel(entrance_distance)
+                    self.climb_mountain()
+                    return
+            else:
+                self.replay_moves(moves)
+
+    def enter_tunnel(self, entrance_distance):
+        """Drive toward halfway and confirm a close view of the tunnel arch."""
+        travel = entrance_distance + TUNNEL_MIDPOINT_FROM_LINE
+        duration = travel / TUNNEL_ENTRY_SPEED
+        close_views = 0
+        with self.sampled_camera():
+            start = self.sim_seconds()
+            while self.sim_seconds() - start < duration + 0.60:
+                elapsed = self.sim_seconds() - start
+                sample = self.next_camera_frame()
+                if sample is not None and elapsed >= duration * 0.65:
+                    image = cv2.resize(sample[1], (IMAGE_WIDTH, IMAGE_HEIGHT),
+                                       interpolation=cv2.INTER_AREA)
+                    if tunnel_brick_fraction(image) >= 0.28:
+                        close_views += 1
+                if elapsed >= duration and close_views >= 2:
+                    break
+                self.hold_move(CONTROL_PERIOD, TUNNEL_ENTRY_SPEED)
+        if close_views < 2:
+            raise RuntimeError('The camera did not confirm a close view of the tunnel.')
+        self.get_logger().info('Camera confirmed a close approach to the tunnel.')
+        self.hold_move(1.0)
+
+    def respawn_at_mountain(self):
+        """Place the stationary robot on the pink line using the respawn service."""
+        self.hold_move(0.25)
+        request = Pose(name=ROBOT_MODEL)
+        request.position.x, request.position.y, request.position.z = MOUNTAIN_SPAWN
+        request.orientation.z = 1.0
+        ok, response = GazeboNode().request(
+            f'{WORLD}/set_pose/blocking', request, Pose, Boolean, 5000,
+        )
+        if not ok or not response.data:
+            raise RuntimeError('Gazebo did not confirm the pink-line respawn.')
+        self.hold_move(0.55)
+        self.get_logger().info('Respawned on the tunnel pink line, facing west.')
+
+    def replay_moves(self, moves):
+        """Run a section's timed driving and clue stops."""
+        for move in moves:
+            if move.traffic_stop is not None:
+                self.wait_for_traffic(move.traffic_stop, move.seconds)
+            elif move.board is not None:
+                self.scan(move.board, move.seconds)
+            else:
+                self.hold_move(move.seconds, move.forward, move.turn)
+
+    def climb_mountain(self):
+        """Replay the climb from the pink line and park facing the final board."""
+        self.respawn_at_mountain()
+        self.get_logger().info('Driving the mountain route from the pink line.')
+        move_end = self.sim_seconds()
+        for seconds, speed, turn in MOUNTAIN_MOVES:
+            move_end += seconds
+            remaining = move_end - self.sim_seconds()
+            if remaining >= STEP_SECONDS / 2:
+                self.hold_move(remaining, speed, turn)
+        with self.sampled_camera():
+            self.frame_final_board()
+        self.scan(8, FINAL_SCAN_SECONDS)
+
+    def frame_final_board(self):
+        """Center the final sign from a stationary position on the summit."""
+        self.hold_move(0.25)
+        start = last_frame = self.sim_seconds()
+        turn = 0.0
+        centered = 0
+        while self.sim_seconds() - start < FINAL_BOARD_TIMEOUT:
+            sample = self.next_camera_frame()
+            if sample is not None:
+                last_frame, frame = sample
+                image = cv2.resize(frame, (IMAGE_WIDTH, IMAGE_HEIGHT),
+                                   interpolation=cv2.INTER_AREA)
+                board = observe_final_board(image)
+                if board is not None:
+                    centered = centered + 1 if abs(board) < 8 else 0
+                    if centered >= 2:
+                        return
+                    turn = max(-0.65, min(0.65, -0.035 * board))
+                else:
+                    centered = 0
+                    turn = 0.0
+            if self.sim_seconds() - last_frame > MAX_FRAME_AGE:
+                turn = 0.0
+            self.hold_move(CONTROL_PERIOD, turn=turn)
+        raise RuntimeError('The camera could not confirm clue 8 at the end of the climb.')
+
+    def drive_course(self):
+        """Replay the route until its mountain handoff."""
+        for section, moves in COURSE_ROUTE:
+            if section == TUNNEL_SECTION and self.stop_at_tunnel:
+                self.get_logger().info('Stopping before the timed tunnel climb.')
+                return
+            self.get_logger().info(section)
+            if section == WATER_CROSSING and self.bridge_vision:
+                self.cross_bridge(moves)
+            elif section == OPEN_GROUND_SECTION and self.bridge_vision:
+                entrance_distance = self.align_at_tunnel()
+                # Clue 7 is on the left as the robot faces the tunnel.
+                self.hold_move(0.40, 0.0, 1.6)
+                self.scan(7, 1.0)
+                self.hold_move(0.40, 0.0, -1.6)
+                if not self.stop_at_tunnel:
+                    self.enter_tunnel(entrance_distance)
+                    self.climb_mountain()
+                    return
+            else:
+                self.replay_moves(moves)
+
     def drive(self):
         """Run the course, then stop the robot and the competition timer."""
         self.wait_for_start()
@@ -477,38 +775,19 @@ class DriverNode(Node):
             self.round_deadline = now + round(ROUND_LIMIT * NANOSECONDS_PER_SECOND)
             if not self.mountain_only:
                 self.score_timer(0)
+                self.scoring_active = True
                 started = True
             self.hold_move(0.20)
-            route = MOUNTAIN_ROUTE if self.mountain_only else COURSE_ROUTE
-            for section, moves in route:
-                if section == TUNNEL_SECTION and self.stop_at_tunnel and not self.mountain_only:
-                    self.get_logger().info('Stopping before the timed tunnel climb.')
-                    break
-                self.get_logger().info(section)
-                if section == WATER_CROSSING and self.bridge_vision:
-                    self.cross_bridge(moves)
-                    continue
-                if section == OPEN_GROUND_SECTION and self.bridge_vision:
-                    entrance_distance = self.align_at_tunnel()
-                    # Clue 7 is on the left as the robot faces the tunnel.
-                    self.hold_move(0.40, 0.0, 1.6)
-                    self.scan(7, 1.0)
-                    self.hold_move(0.40, 0.0, -1.6)
-                    if not self.stop_at_tunnel and entrance_distance > 0.0:
-                        self.hold_move(entrance_distance / 0.23, 0.23)
-                    continue
-                for move in moves:
-                    if move.traffic_stop is not None:
-                        self.wait_for_traffic(move.traffic_stop, move.seconds)
-                    elif move.board is not None:
-                        self.scan(move.board, move.seconds)
-                    else:
-                        self.hold_move(move.seconds, move.forward, move.turn)
+            if self.mountain_only:
+                self.climb_mountain()
+            else:
+                self.drive_course()
             self.hold_move(0.25)
-            self.get_logger().info('Timed course replay finished.')
+            self.get_logger().info('Course drive finished.')
         finally:
             try:
                 self.send_move(0.0, 0.0)
+                self.scoring_active = False
                 if started:
                     self.score_timer(-1)
                     self.score_pub.wait_for_all_acked(Duration(seconds=0.5))

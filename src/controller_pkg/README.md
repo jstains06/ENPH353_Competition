@@ -23,10 +23,10 @@ On any machine running `signboard_vision_node`, create the system-site-packages 
 ### Subscribed by Vision
 - `/camera/image_raw` (`sensor_msgs/msg/Image`, `SensorDataQoS` depth 1) — Raw `720x480` simulation camera feed.
 - `/clock` (`rosgraph_msgs/msg/Clock`, `SensorDataQoS`) — Monitors sim time for automatic `-1,NA` stop at `236.0 s`.
-- `/vision/stop_run` (`std_msgs/msg/Bool`, depth 10) — Driving node publishes `True` after clearing the tunnel to send `-1,NA` immediately.
+- `/vision/stop_run` (`std_msgs/msg/Bool`, depth 10) — Optional signal to send `-1,NA` when running the vision node standalone.
 
 ### Published by Vision
-- `/score_tracker` (`std_msgs/msg/String`, depth 10) — Formatted `TeamID,Password,ClueID,VALUE` (`1.05 s` start delay, `180 ms` cooldown).
+- `/clue_submission` (`std_msgs/msg/String`, depth 10) — Formatted `TeamID,Password,ClueID,VALUE` in the competition launch. The driver forwards clues to `/score_tracker` between its timer messages. Standalone vision publishes directly to `/score_tracker`.
 - `/vision/board_in_view` (`std_msgs/msg/Bool`, depth 10) — `True` while an unlocked signboard is in reading range; flips `False` immediately once locked.
 - `/vision/debug_image` (`sensor_msgs/msg/Image`, depth 1) — Annotated debug feed (rendered only when a viewer is subscribed).
 
@@ -38,10 +38,21 @@ On any machine running `signboard_vision_node`, create the system-site-packages 
 
 The driving node samples one in three camera frames during the water crossing.
 It uses the pink dirt-exit and tunnel lines for alignment after the crossing.
-The normal route includes the clue 6 and 7 stops and continues up the mountain.
+After scanning clue 7, the driver aims for the middle of the tunnel and
+checks the camera for a close view of the arch. It respawns on the pink line
+outside the entrance, facing west. The climb uses velocity commands timed
+by the simulation clock. At the summit the camera centers the final clue
+before the robot parks for the scan.
 For practice, use `stop_at_tunnel:=true` to stop before the timed climb.
+Use `mountain_only:=true` to respawn directly on the pink line and practice the climb.
 Use `bridge_vision:=false` to compare against the original timed route.
 These arguments also work with `control.launch.xml` for driving without the
 signboard reader.
+
+The competition launch reads `/camera/image_raw` and `/clock` from the
+simulator. The driver uses Gazebo's pose service for the pink-line respawn.
+The Gazebo Harmonic Python packages `python3-gz-msgs10` and
+`python3-gz-transport13` support that request. The fixed-step physics controls
+are available through `control.launch.xml` for practice.
 
 The signboard reader also runs standalone with `vision.launch.py`.

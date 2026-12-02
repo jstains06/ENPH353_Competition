@@ -63,7 +63,5 @@ PY
 
 # Practice the climb from the pink line at the base of the mountain.
 sim353-mountain() {
-    ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{}' >/dev/null || return
-    sim353-place 3.981 2.306 180 || return
     ros2 launch controller_pkg control.launch.xml mountain_only:=true fixed_steps:=true
 }

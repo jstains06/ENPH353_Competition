@@ -57,6 +57,7 @@ class SignboardVisionNode(Node):
         self.declare_parameter("password", "multi21")
         self.declare_parameter("model_path", resolve_default_model_path())
         self.declare_parameter("manage_timer", True)
+        self.declare_parameter("submission_topic", "/score_tracker")
         self.declare_parameter("max_sim_sec", 236.0)
         self.declare_parameter("debug_rate_hz", 8.0)
 
@@ -64,6 +65,7 @@ class SignboardVisionNode(Node):
         password = str(self.get_parameter("password").value)
         model_path = str(self.get_parameter("model_path").value)
         self.manage_timer = bool(self.get_parameter("manage_timer").value)
+        submission_topic = str(self.get_parameter("submission_topic").value)
         self.max_sim_sec = float(self.get_parameter("max_sim_sec").value)
         debug_rate_hz = float(self.get_parameter("debug_rate_hz").value)
         self.min_debug_period = (1.0 / debug_rate_hz) if debug_rate_hz > 0.0 else 0.125
@@ -96,8 +98,13 @@ class SignboardVisionNode(Node):
         self.last_latency_ms: float = 0.0
         self.frame_count: int = 0
 
+<<<<<<< Updated upstream
         # Publishers
         self.score_pub = self.create_publisher(String, "/score_tracker", 10)
+=======
+        # Publishers: competition score tracker, partner slow-down handshake, and debug view
+        self.score_pub = self.create_publisher(String, submission_topic, 10)
+>>>>>>> Stashed changes
         self.board_in_view_pub = self.create_publisher(Bool, "/vision/board_in_view", 10)
         self.obstacle_clear_pub = self.create_publisher(Bool, "/vision/obstacle_clear", 10)
         self.debug_img_pub = self.create_publisher(Image, "/vision/debug_image", 1)
@@ -166,7 +173,7 @@ class SignboardVisionNode(Node):
         payload = self.sub_queue.pop_ready(now=time.monotonic())
         if payload is not None:
             self.score_pub.publish(String(data=payload))
-            self.get_logger().info(f"PUB /score_tracker -> {payload}")
+            self.get_logger().info(f"PUB {self.score_pub.topic_name} -> {payload}")
 
     def _is_clue_already_locked(self, clue_id: int) -> bool:
         slots = getattr(self.tracker, "slots", None)

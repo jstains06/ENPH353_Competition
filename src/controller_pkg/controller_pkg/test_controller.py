@@ -374,14 +374,18 @@ class DriverNode(Node):
         with self.sampled_camera():
             start = self.sim_seconds()
             last_valid = None
+            last_sample = None
             speed, turn = 0.0, search_turn
             recovery_turn = 0.0
+            recovery_speed = 0.0
             aligned_frames = 0
+            loss_timeout = 5.0 if tunnel else 2.0
             while self.sim_seconds() - start < 16.0:
                 now = self.sim_seconds()
                 sample = self.next_camera_frame()
                 if sample is not None:
                     stamp, frame = sample
+                    last_sample = stamp
                     view = observe_pink_line(frame, tunnel=tunnel)
                     if view is not None:
                         last_valid = stamp
@@ -392,19 +396,25 @@ class DriverNode(Node):
                             recovery_turn = copysign(0.65, -view.heading)
                         else:
                             recovery_turn = 0.0
+                        # At the dirt exit the stripe can clip out of the side of the
+                        # frame as we turn perpendicular to it. Widen the view in
+                        # reverse while the robot is still on the approach.
+                        recovery_speed = 0.0 if tunnel else -0.12
                         aligned_frames = aligned_frames + 1 if aligned else 0
                         if aligned_frames >= 2:
                             self.get_logger().info(f'{landmark} confirmed by camera.')
                             return view
                     elif last_valid is not None:
-                        speed, turn = 0.0, recovery_turn
+                        speed, turn = recovery_speed, recovery_turn
                         aligned_frames = 0
                 if last_valid is None:
                     if now - start > 3.4:
                         raise RuntimeError(f'{landmark} line did not come into view.')
-                elif now - last_valid > 2.0:
+                elif now - last_valid > loss_timeout:
                     raise RuntimeError(f'Lost sight of the {landmark.lower()} line.')
-                elif now - last_valid > MAX_FRAME_AGE:
+                elif now - last_sample > MAX_FRAME_AGE:
+                    speed, turn = 0.0, recovery_turn
+                elif tunnel and now - last_valid > MAX_FRAME_AGE:
                     speed, turn = 0.0, recovery_turn
                 self.hold_move(CONTROL_PERIOD, speed, turn)
             raise RuntimeError(f'The robot did not align at the {landmark.lower()} in time.')
@@ -421,7 +431,13 @@ class DriverNode(Node):
             self.hold_move(approach_distance / 0.20, 0.20)
         self.hold_move(0.93, 0.0, 1.8)
         self.hold_move(6.65, 0.36)
-        self.hold_move(0.55, 0.0, 1.5)
+        # Cross the crest on the left, then go around the south side of clue 7
+        # to acquire the entrance from its open (east) side.
+        self.hold_move(0.94, 0.0, -1.8)
+        self.hold_move(2.27, 0.34)
+        self.hold_move(0.95, 0.0, 1.8)
+        self.hold_move(1.95, 0.32)
+        self.hold_move(0.56, 0.0, 1.8)
         entrance = self.align_on_line('Tunnel entrance', 0.45, tunnel=True)
         return max(0.0, min(0.40, TUNNEL_STANDOFF + entrance.forward))
 

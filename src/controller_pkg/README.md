@@ -9,7 +9,8 @@ Autonomous driving and signboard recognition package for ENPH 353.
 - `controller_pkg/eval_char_cnn.py` — Batched CPU inference wrapper (`ai-edge-litert`).
 - `controller_pkg/clue_tracker.py` — Levenshtein Clue ID matcher (`1..8`), multi-frame voter, and `180 ms` cooldown queue.
 - `models/char_cnn_36cls.tflite` — Trained `79,484`-parameter 36-class character CNN.
-- `launch/vision.launch.py` — Launch entry point for competition runs.
+- `controller_pkg/bridge_drive.py` — Camera-based bridge perception and PD steering.
+- `launch/competition.launch.py` — Launches driving and signboard recognition together.
 
 ## One-Time Python Environment Setup (`~/tflite_venv`)
 On any machine running `signboard_vision_node`, create the system-site-packages venv once:
@@ -33,9 +34,14 @@ On any machine running `signboard_vision_node`, create the system-site-packages 
 
     source /opt/ros/jazzy/setup.bash
     source ~/2026_competition_ws/install/setup.bash
-    ros2 launch controller_pkg vision.launch.py team_id:=FizzBot password:=pw123
+    ros2 launch controller_pkg competition.launch.py team_id:=FizzBot password:=pw123
 
-## Adding the Driving Node Later
-1. Place `driving_node.py` inside `controller_pkg/controller_pkg/`.
-2. Register `"driving_node = controller_pkg.driving_node:main"` in `setup.py` under `console_scripts`.
-3. Add a second `Node(...)` entry in `launch/vision.launch.py` and rebuild with `colcon build --symlink-install --packages-select controller_pkg`.
+The driving node samples one in three camera frames during the water crossing.
+It uses the pink dirt-exit and tunnel lines for alignment after the crossing.
+The normal route includes the clue 6 and 7 stops and continues up the mountain.
+For practice, use `stop_at_tunnel:=true` to stop before the timed climb.
+Use `bridge_vision:=false` to compare against the original timed route.
+These arguments also work with `control.launch.xml` for driving without the
+signboard reader.
+
+The signboard reader also runs standalone with `vision.launch.py`.

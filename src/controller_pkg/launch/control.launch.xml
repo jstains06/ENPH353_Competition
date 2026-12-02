@@ -1,6 +1,8 @@
 <launch>
     <arg name="fixed_steps" default="false" />
     <arg name="mountain_only" default="false" />
+    <arg name="bridge_vision" default="true" />
+    <arg name="stop_at_tunnel" default="false" />
     <node if="$(var fixed_steps)" pkg="ros_gz_bridge" exec="parameter_bridge"
           name="course_replay_bridge"
           args="/world/fast_world/control@ros_gz_interfaces/srv/ControlWorld
@@ -9,5 +11,7 @@
     <node pkg="controller_pkg" exec="controller" on_exit="shutdown">
         <param name="fixed_steps" value="$(var fixed_steps)" />
         <param name="mountain_only" value="$(var mountain_only)" />
+        <param name="bridge_vision" value="$(var bridge_vision)" />
+        <param name="stop_at_tunnel" value="$(var stop_at_tunnel)" />
     </node>
 </launch>

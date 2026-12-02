@@ -3,6 +3,11 @@
 from dataclasses import dataclass
 
 
+WATER_CROSSING = 'Water crossing'
+OPEN_GROUND_SECTION = 'Open ground to the hill entrance'
+TUNNEL_SECTION = 'Tunnel and first hill ramp'
+
+
 @dataclass(frozen=True)
 class Move:
     """A timed velocity command or a stop for a clue or traffic."""
@@ -404,7 +409,7 @@ COURSE_ROUTE = (
         Move(0.140, 0.34, -0.4257),
     )),
     # 72.02 s from the start
-    ('Water crossing and clue 6', (
+    (WATER_CROSSING, (
         Move(0.140, 0.43, -0.4102),
         Move(0.140, 0.43, -0.4732),
         Move(0.140, 0.43, -0.5075),
@@ -436,6 +441,8 @@ COURSE_ROUTE = (
         Move(0.095, 0.23, -0.0269),
         Move(0.095, 0.23, -0.0026),
         Move(0.095, 0.23, 0.0048),
+    )),
+    ('Clue 6 and the far bank', (
         Move(0.350, 0.00, -1.8000),
         Move(0.275, 0.00, -0.5383),
         Move(1.000, board=6),
@@ -472,7 +479,7 @@ COURSE_ROUTE = (
         Move(0.140, 0.34, 0.3469),
     )),
     # 85.22 s from the start
-    ('Open ground to the hill entrance', (
+    (OPEN_GROUND_SECTION, (
         Move(0.140, 0.34, 0.2925),
         Move(0.140, 0.34, 0.4444),
         Move(0.140, 0.34, 0.6950),
@@ -536,7 +543,7 @@ COURSE_ROUTE = (
         Move(0.320, 0.43, 0.2097),
     )),
     # 97.46 s from the start
-    ('Tunnel and first hill ramp', (
+    (TUNNEL_SECTION, (
         Move(0.320, 0.36, -0.0458),
         Move(0.320, 0.36, 0.0231),
         Move(0.320, 0.36, 0.0115),

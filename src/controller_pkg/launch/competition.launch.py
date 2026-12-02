@@ -10,6 +10,8 @@ def generate_launch_description() -> LaunchDescription:
     password_arg = DeclareLaunchArgument("password", default_value="multi21")
     fixed_steps_arg = DeclareLaunchArgument("fixed_steps", default_value="false")
     mountain_only_arg = DeclareLaunchArgument("mountain_only", default_value="false")
+    bridge_vision_arg = DeclareLaunchArgument("bridge_vision", default_value="true")
+    stop_at_tunnel_arg = DeclareLaunchArgument("stop_at_tunnel", default_value="false")
 
     replay_bridge = Node(
         condition=IfCondition(LaunchConfiguration("fixed_steps")),
@@ -52,6 +54,8 @@ def generate_launch_description() -> LaunchDescription:
                 "team_password": LaunchConfiguration("password"),
                 "fixed_steps": LaunchConfiguration("fixed_steps"),
                 "mountain_only": LaunchConfiguration("mountain_only"),
+                "bridge_vision": LaunchConfiguration("bridge_vision"),
+                "stop_at_tunnel": LaunchConfiguration("stop_at_tunnel"),
             }
         ],
     )
@@ -61,6 +65,8 @@ def generate_launch_description() -> LaunchDescription:
         password_arg,
         fixed_steps_arg,
         mountain_only_arg,
+        bridge_vision_arg,
+        stop_at_tunnel_arg,
         replay_bridge,
         vision_node,
         driver_node,

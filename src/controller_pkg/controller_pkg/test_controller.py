@@ -2,6 +2,7 @@
 """Drive the competition route with timed moves and camera steering at the bridge."""
 
 from contextlib import contextmanager
+from math import cos, sin
 from threading import Event
 from time import monotonic, sleep
 
@@ -72,6 +73,9 @@ BANK_APPROACH_SECONDS = 2.65
 BANK_APPROACH_SPEED = 0.23
 MIN_CROSSING_TRAVEL = 1.95
 ROBOT_MODEL = 'my_robot'
+# Match the initial pose in my_robot_bringup/launch/my_robot.launch.py.
+START_SPAWN = (-5.5, -2.5, 0.1)
+START_YAW = 1.57
 TUNNEL_ENTRY_SECONDS = 4.2
 TUNNEL_ENTRY_SPEED = 0.28
 FINAL_BOARD_TIMEOUT = 3.0
@@ -533,17 +537,22 @@ class DriverNode(Node):
         self.hold_move(1.43, 0.32)
         self.hold_move(1.00, 0.0, 1.8)
 
-    def respawn_at_mountain(self):
-        """Place the stationary robot on the pink line using the respawn service."""
-        self.hold_move(0.25)
+    def set_respawn_pose(self, position, orientation_z, orientation_w=0.0):
+        """Ask Gazebo to place the stationary robot at a respawn pose."""
         request = Pose(name=ROBOT_MODEL)
-        request.position.x, request.position.y, request.position.z = MOUNTAIN_SPAWN
-        request.orientation.z = 1.0
+        request.position.x, request.position.y, request.position.z = position
+        request.orientation.z = orientation_z
+        request.orientation.w = orientation_w
         self.check_route_reset()
         ok, response = GazeboNode().request(
             f'{WORLD}/set_pose/blocking', request, Pose, Boolean, 5000,
         )
-        if not ok or not response.data:
+        return ok and response.data
+
+    def respawn_at_mountain(self):
+        """Place the stationary robot on the pink line using the respawn service."""
+        self.hold_move(0.25)
+        if not self.set_respawn_pose(MOUNTAIN_SPAWN, 1.0):
             raise RouteBlocked('Gazebo did not confirm the pink-line respawn.')
         self.hold_move(0.55)
         self.get_logger().info('Respawned on the tunnel pink line, facing west.')
@@ -626,11 +635,17 @@ class DriverNode(Node):
     def drive_attempts(self):
         """Run from the start after each reset within the same competition round."""
         run_route = self.climb_mountain if self.mountain_only else self.drive_course
-        settle = 0.20
+        restarting = False
         while True:
             try:
                 try:
-                    self.hold_move(settle)
+                    # Give Gazebo's R-key reset time to run before setting the robot pose.
+                    self.hold_move(0.20)
+                    if restarting:
+                        half_yaw = START_YAW / 2
+                        if not self.set_respawn_pose(START_SPAWN, sin(half_yaw), cos(half_yaw)):
+                            raise RouteBlocked('Gazebo did not confirm the starting-box respawn.')
+                        self.hold_move(RESET_SETTLE)
                     run_route()
                     self.hold_move(0.25)
                     return
@@ -642,7 +657,7 @@ class DriverNode(Node):
             except RouteRestart:
                 self.send_move(0.0, 0.0)
                 self.get_logger().info('Gazebo reset received. Restarting the driving route.')
-                settle = RESET_SETTLE
+                restarting = True
 
     def drive(self):
         """Run the course, then stop the robot and the competition timer."""

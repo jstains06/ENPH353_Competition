@@ -1,6 +1,7 @@
 """Check that the Gazebo reset restarts driving within the active round."""
 
 from functools import partial
+from math import atan2
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
@@ -46,7 +47,7 @@ def test_restarts_preserve_the_competition_round():
         sim_time_ns=10 * controller.NANOSECONDS_PER_SECOND,
     )
     driver.drive_attempts = partial(DriverNode.drive_attempts, driver)
-    driver.hold_move.side_effect = [None, None, RouteRestart, None, None]
+    driver.hold_move.side_effect = [None, None, None, RouteRestart, None, None, None]
     observed_rounds = []
 
     def attempt():
@@ -62,9 +63,16 @@ def test_restarts_preserve_the_competition_round():
     deadline = round((10 + controller.ROUND_LIMIT) * controller.NANOSECONDS_PER_SECOND)
     assert observed_rounds == [(deadline, True)] * 3
     assert driver.score_timer.call_args_list == [call(0), call(-1)]
+    assert driver.set_respawn_pose.call_count == 2
+    for respawn in driver.set_respawn_pose.call_args_list:
+        position, orientation_z, orientation_w = respawn.args
+        assert position == (-5.5, -2.5, 0.1)
+        assert 2 * atan2(orientation_z, orientation_w) == pytest.approx(1.57)
     assert driver.hold_move.call_args_list == [
         call(0.20),
+        call(0.20),
         call(controller.RESET_SETTLE),
+        call(0.20),
         call(0.20),
         call(controller.RESET_SETTLE),
         call(0.25),
